@@ -6,13 +6,33 @@ const assessmentSchema = new mongoose.Schema(
     developerProfileId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "DeveloperProfile",
-      required: true
+      required: false
     },
 
     status: {
       type: String,
       enum: ["pending", "processing", "completed", "failed"],
       default: "pending"
+    },
+
+    accessTokenHash: {
+      type: String,
+      required: true,
+      select: false
+    },
+
+    jobError: String,
+    githubUsername: String,
+    githubName: String,
+    githubUrl: String,
+    publicRepos: Number,
+    repositoriesScanned: {
+      type: Number,
+      default: 0
+    },
+    repositoriesDetailed: {
+      type: Number,
+      default: 0
     },
 
     claims: [{

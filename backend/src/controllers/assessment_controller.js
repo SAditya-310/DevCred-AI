@@ -1,3 +1,5 @@
+const crypto = require("node:crypto");
+const mongoose = require("mongoose");
 
 const { extractResumeText } =
   require("../services/resume_service");
@@ -7,6 +9,9 @@ const githubService =
 
 const { extractEvidence } =
   require("../services/evidence_service");
+
+const { analyzeRepositories } =
+  require("../services/repository_analysis_service");
 
 const {
   extractResumeData,
@@ -19,59 +24,50 @@ const DeveloperProfile =
 const Assessment =
   require("../models/Assessment");
 
-// Limit simultaneous repository requests
-async function mapWithConcurrency(items, limit, callback) {
-  const results = [];
+const MAX_AI_EVIDENCE_PER_SKILL = 10;
 
-  for (let i = 0; i < items.length; i += limit) {
-    const batch = items.slice(i, i + limit);
-
-    const batchResults = await Promise.all(
-      batch.map(callback)
-    );
-
-    results.push(...batchResults);
-  }
-
-  return results;
+function hashAccessToken(token) {
+  return crypto.createHash("sha256").update(token).digest("hex");
 }
 
-async function createAssessment(req, res) {
-  const startTime = Date.now();
-  let stage = "request validation";
+function prepareEvidenceForGemini(evidence) {
+  return evidence.map(item => ({
+    ...item,
+    repositories: [...item.repositories]
+      .sort((left, right) => {
+        const languageDifference =
+          Number(right.languageMatch) - Number(left.languageMatch);
+
+        if (languageDifference !== 0) return languageDifference;
+        return Number(right.textMatch) - Number(left.textMatch);
+      })
+      .slice(0, MAX_AI_EVIDENCE_PER_SKILL)
+  }));
+}
+
+async function processAssessment({
+  assessmentId,
+  username,
+  resumeBuffer,
+  startedAt
+}) {
+  let stage = "resume and GitHub profile retrieval";
 
   try {
-    // STEP 1: Validate uploaded resume
-    if (!req.file) {
-      return res.status(400).json({
-        success: false,
-        message: "Please upload a PDF resume"
-      });
-    }
+    const [pdfResult, githubProfile] = await Promise.all([
+      extractResumeText(resumeBuffer),
+      githubService.getUserProfile(username)
+    ]);
 
-    // STEP 2: Validate GitHub username
-    const username = req.body.username?.trim();
+    stage = "resume extraction and GitHub repository scan";
+    const [resumeData, repositories] = await Promise.all([
+      extractResumeData(pdfResult.text),
+      githubService.getRepositories(
+        username,
+        githubProfile.public_repos
+      )
+    ]);
 
-    if (!username) {
-      return res.status(400).json({
-        success: false,
-        message: "GitHub username is required"
-      });
-    }
-
-    // STEP 3: Extract text from PDF
-    stage = "PDF text extraction";
-    const pdfResult = await extractResumeText(
-      req.file.buffer
-    );
-
-    // STEP 4: Extract structured resume information
-    stage = "Gemini resume extraction";
-    const resumeData = await extractResumeData(
-      pdfResult.text
-    );
-
-    // STEP 5: Extract and normalize skill claims
     const skills = [
       ...new Set(
         (resumeData.skills || [])
@@ -82,76 +78,29 @@ async function createAssessment(req, res) {
     ];
 
     if (skills.length === 0 || skills.length > 30) {
-      return res.status(400).json({
-        success: false,
-        message: "Resume must contain between 1 and 30 identifiable skills"
-      });
+      throw new Error(
+        "Resume must contain between 1 and 30 identifiable skills"
+      );
     }
 
-    // STEP 6: Fetch GitHub profile
-    stage = "GitHub profile lookup";
-    const githubProfile =
-      await githubService.getUserProfile(username);
+    stage = "detailed GitHub repository analysis";
+    const detailedRepositories = await analyzeRepositories(
+      username,
+      repositories
+    );
 
-    // STEP 7: Fetch repositories
-    stage = "GitHub repository lookup";
-    const repositories =
-      await githubService.getRepositories(username);
-
-    // Analyze up to 10 recently updated repositories
-    const selectedRepos = repositories.slice(0, 10);
-
-    // STEP 8: Collect repository evidence
-    stage = "GitHub repository evidence collection";
-    const analyzedRepositories =
-      await mapWithConcurrency(
-        selectedRepos,
-        3,
-        async (repo) => {
-          const [languages, commits, readmeContent] =
-            await Promise.all([
-              githubService.getRepositoryLanguages(
-                username,
-                repo.name
-              ),
-
-              githubService.getRepositoryCommits(
-                username,
-                repo.name
-              ),
-
-              githubService.getReadmeContent(
-                username,
-                repo.name
-              )
-            ]);
-
-          return {
-            name: repo.name,
-            description: repo.description,
-            stars: repo.stargazers_count,
-            forks: repo.forks_count,
-            languages,
-            recentCommitCount: commits.length,
-            readmeContent
-          };
-        }
-      );
-
-    // STEP 9: Generate structured evidence
+    stage = "skill evidence extraction";
     const evidence = extractEvidence(
-      analyzedRepositories,
+      detailedRepositories,
       skills
     );
 
-    // STEP 10: Gemini skill verification
     stage = "Gemini skill verification";
     const aiResult = await verifySkills(
       skills,
-      evidence
+      prepareEvidenceForGemini(evidence)
     );
 
-    // STEP 11: Calculate overall score
     const overallScore = Math.round(
       aiResult.claims.reduce(
         (sum, claim) => sum + claim.confidence,
@@ -159,100 +108,220 @@ async function createAssessment(req, res) {
       ) / Math.max(aiResult.claims.length, 1)
     );
 
-    // STEP 12: Save developer profile
-    stage = "developer profile save";
-    const developerProfile =
-      await DeveloperProfile.create({
-        githubUsername: githubProfile.login,
-        githubUrl: githubProfile.html_url,
-        claimedSkills: skills,
-        repositoriesAnalyzed: analyzedRepositories.length,
-        resumeData
-      });
+    stage = "saving assessment";
+    const developerProfile = await DeveloperProfile.create({
+      githubUsername: githubProfile.login,
+      githubUrl: githubProfile.html_url,
+      claimedSkills: skills,
+      repositoriesAnalyzed: repositories.length,
+      resumeData
+    });
 
-    // STEP 13: Prepare assessment claims
-    const assessmentClaims = aiResult.claims.map(
-      (claim) => {
-        const matchingEvidence = evidence.find(
-          item =>
-            item.skill.toLowerCase() ===
-            claim.skill.toLowerCase()
-        );
+    const assessmentClaims = aiResult.claims.map(claim => {
+      const matchingEvidence = evidence.find(
+        item =>
+          item.skill.toLowerCase() === claim.skill.toLowerCase()
+      );
 
-        return {
-          skill: claim.skill,
-          verificationStatus:
-            claim.verificationStatus,
-          confidence: claim.confidence,
-          explanation: claim.explanation,
-
-          evidence: (
-            matchingEvidence?.repositories || []
-          ).map(repo => ({
+      return {
+        skill: claim.skill,
+        verificationStatus: claim.verificationStatus,
+        confidence: claim.confidence,
+        explanation: claim.explanation,
+        evidence: (matchingEvidence?.repositories || [])
+          .slice(0, MAX_AI_EVIDENCE_PER_SKILL)
+          .map(repo => ({
             repository: repo.name,
             description: repo.description || "",
             relevance: repo.languageMatch
               ? "Language evidence"
               : "Repository text evidence"
           }))
-        };
-      }
-    );
+      };
+    });
 
-    // STEP 14: Save assessment
-    stage = "assessment save";
-    const assessment = await Assessment.create({
+    const completedAt = Date.now();
+    await Assessment.findByIdAndUpdate(assessmentId, {
       developerProfileId: developerProfile._id,
       status: "completed",
+      githubUsername: githubProfile.login,
+      githubName: githubProfile.name,
+      githubUrl: githubProfile.html_url,
+      publicRepos: githubProfile.public_repos,
+      repositoriesScanned: repositories.length,
+      repositoriesDetailed: detailedRepositories.length,
       claims: assessmentClaims,
       overallScore,
       summary: aiResult.summary,
-      processingTime: Date.now() - startTime
+      processingTime: completedAt - startedAt,
+      jobError: undefined
     });
-
-    // STEP 15: Return complete assessment
-    return res.status(201).json({
-      success: true,
-      message: "Developer assessment completed",
-
-      resume: {
-        filename: req.file.originalname,
-        totalPages: pdfResult.totalPages,
-        name: resumeData.name || null,
-        email: resumeData.email || null,
-        education: resumeData.education || [],
-        skills: resumeData.skills || [],
-        projects: resumeData.projects || [],
-        experience: resumeData.experience || [],
-        achievements: resumeData.achievements || []
-      },
-
-      developer: {
-        username: githubProfile.login,
-        name: githubProfile.name,
-        githubUrl: githubProfile.html_url,
-        publicRepos: githubProfile.public_repos
-      },
-
-      assessment: {
-        id: assessment._id,
-        overallScore: assessment.overallScore,
-        summary: assessment.summary,
-        claims: assessment.claims,
-        processingTime: assessment.processingTime
-      }
-    });
-
   } catch (error) {
-    console.error("Assessment error:", error);
+    const message = `${stage} failed: ${
+      error.message || "Unknown error"
+    }`;
+
+    console.error("Assessment job failed:", message);
+
+    try {
+      await Assessment.findByIdAndUpdate(assessmentId, {
+        status: "failed",
+        jobError: message,
+        processingTime: Date.now() - startedAt
+      });
+    } catch (saveError) {
+      console.error("Could not save failed assessment:", saveError);
+    }
+  }
+}
+
+async function createAssessment(req, res) {
+  const startedAt = Date.now();
+
+  try {
+    if (!req.file) {
+      return res.status(400).json({
+        success: false,
+        message: "Please upload a PDF resume"
+      });
+    }
+
+    const username = req.body.username?.trim().replace(/^@/, "");
+    if (!username) {
+      return res.status(400).json({
+        success: false,
+        message: "GitHub username is required"
+      });
+    }
+
+    const accessToken = crypto.randomBytes(32).toString("hex");
+    const assessment = await Assessment.create({
+      status: "processing",
+      githubUsername: username,
+      accessTokenHash: hashAccessToken(accessToken)
+    });
+
+    setImmediate(() => {
+      void processAssessment({
+        assessmentId: assessment._id,
+        username,
+        resumeBuffer: req.file.buffer,
+        startedAt
+      });
+    });
+
+    const acceptedInMs = Date.now() - startedAt;
+    return res.status(202).json({
+      success: true,
+      status: "processing",
+      acceptedInMs,
+      message: "Assessment accepted and processing in the background",
+      assessment: {
+        id: assessment._id
+      },
+      accessToken
+    });
+  } catch (error) {
+    console.error("Could not accept assessment:", error);
 
     return res.status(error.status || 500).json({
       success: false,
-      message: `${stage} failed: ${
-        error.message || "Unknown error"
-      }`
+      message: error.message || "Could not start assessment"
     });
   }
 }
 
-module.exports = { createAssessment };
+async function getAssessmentStatus(req, res) {
+  try {
+    const { id } = req.params;
+    const accessToken = req.get("x-assessment-token");
+
+    if (!mongoose.isValidObjectId(id) || !accessToken) {
+      return res.status(404).json({
+        success: false,
+        message: "Assessment not found"
+      });
+    }
+
+    const assessment = await Assessment.findById(id)
+      .select("+accessTokenHash")
+      .lean();
+
+    if (!assessment) {
+      return res.status(404).json({
+        success: false,
+        message: "Assessment not found"
+      });
+    }
+
+    if (typeof assessment.accessTokenHash !== "string") {
+      return res.status(404).json({
+        success: false,
+        message: "Assessment not found"
+      });
+    }
+
+    const expectedHash = Buffer.from(
+      assessment.accessTokenHash,
+      "hex"
+    );
+    const actualHash = Buffer.from(
+      hashAccessToken(accessToken),
+      "hex"
+    );
+
+    if (
+      expectedHash.length !== actualHash.length ||
+      !crypto.timingSafeEqual(expectedHash, actualHash)
+    ) {
+      return res.status(404).json({
+        success: false,
+        message: "Assessment not found"
+      });
+    }
+
+    const response = {
+      success: true,
+      status: assessment.status,
+      githubUsername: assessment.githubUsername,
+      repositoriesScanned: assessment.repositoriesScanned,
+      repositoriesDetailed: assessment.repositoriesDetailed
+    };
+
+    if (assessment.status === "failed") {
+      response.message = assessment.jobError;
+    }
+
+    if (assessment.status === "completed") {
+      response.developer = {
+        username: assessment.githubUsername,
+        name: assessment.githubName,
+        githubUrl: assessment.githubUrl,
+        publicRepos: assessment.publicRepos
+      };
+      response.assessment = {
+        id: assessment._id,
+        overallScore: assessment.overallScore,
+        summary: assessment.summary,
+        claims: assessment.claims,
+        processingTime: assessment.processingTime,
+        repositoriesScanned: assessment.repositoriesScanned,
+        repositoriesDetailed: assessment.repositoriesDetailed
+      };
+    }
+
+    return res.status(200).json(response);
+  } catch (error) {
+    console.error("Assessment status lookup failed:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Could not retrieve assessment status"
+    });
+  }
+}
+
+module.exports = {
+  createAssessment,
+  getAssessmentStatus
+};

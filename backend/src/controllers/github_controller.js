@@ -17,7 +17,10 @@ async function analyzeGithubProfile(req, res) {
 
     // Fetch repositories
     const repositories =
-      await githubService.getRepositories(username);
+      await githubService.getRepositories(
+        username,
+        Math.min(profile.public_repos || 0, 20)
+      );
 
     // Analyze repositories
     const analyzedRepositories = await Promise.all(

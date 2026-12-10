@@ -2,7 +2,10 @@
 const express = require("express");
 const multer = require("multer");
 
-const { createAssessment } = require("../controllers/assessment_controller");
+const {
+  createAssessment,
+  getAssessmentStatus
+} = require("../controllers/assessment_controller");
 
 const router = express.Router();
 
@@ -22,5 +25,6 @@ const upload = multer({
 
 // Create assessment using resume + GitHub username
 router.post("/", upload.single("resume"), createAssessment);
+router.get("/:id", getAssessmentStatus);
 
 module.exports = router;

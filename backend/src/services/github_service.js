@@ -1,5 +1,7 @@
 
 const BASE_URL = "https://api.github.com";
+const PAGE_SIZE = 100;
+const MAX_REPOSITORIES = 1000;
 
 const headers = {
   Accept: "application/vnd.github+json",
@@ -31,10 +33,27 @@ async function getUserProfile(username) {
 }
 
 // 2. Fetch public repositories
-async function getRepositories(username) {
-  return githubRequest(
-    `/users/${encodeURIComponent(username)}/repos?sort=updated&per_page=20`
+async function getRepositories(
+  username,
+  totalCount = 20
+) {
+  const repositoryLimit = Math.min(
+    Math.max(0, Number(totalCount) || 0),
+    MAX_REPOSITORIES
   );
+  const pageCount = Math.ceil(repositoryLimit / PAGE_SIZE);
+
+  if (pageCount === 0) return [];
+
+  const pages = await Promise.all(
+    Array.from({ length: pageCount }, (_, index) =>
+      githubRequest(
+        `/users/${encodeURIComponent(username)}/repos?sort=updated&per_page=${PAGE_SIZE}&page=${index + 1}`
+      )
+    )
+  );
+
+  return pages.flat().slice(0, repositoryLimit);
 }
 
 // 3. Fetch languages used in a repository
@@ -46,9 +65,14 @@ async function getRepositoryLanguages(owner, repo) {
 
 // 4. Fetch recent commits
 async function getRepositoryCommits(owner, repo) {
-  return githubRequest(
-    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits?per_page=10`
-  );
+  try {
+    return await githubRequest(
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits?per_page=10`
+    );
+  } catch (error) {
+    if (error.status === 409) return [];
+    throw error;
+  }
 }
 
 // 5. Fetch README

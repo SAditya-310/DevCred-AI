@@ -41,7 +41,10 @@ function extractEvidence(repositories, claimedSkills) {
   });
 
   for (const repo of repositories) {
-    const languages = Object.keys(repo.languages || {});
+    const languages = [
+      ...Object.keys(repo.languages || {}),
+      ...(repo.language ? [repo.language] : [])
+    ];
 
     const searchableText = [
       repo.name,
