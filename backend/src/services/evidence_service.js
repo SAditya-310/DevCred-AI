@@ -1,5 +1,29 @@
+
 function normalizeSkill(skill) {
   return skill.toLowerCase().trim();
+}
+
+// Prevent accidental substring matches
+function matchesSkill(text, skill) {
+  const normalized = normalizeSkill(skill);
+
+  // Single-character programming languages
+  // such as C must rely on language metadata.
+  if (normalized.length === 1) {
+    return false;
+  }
+
+  const escaped = normalized.replace(
+    /[.*+?^${}()|[\]\\]/g,
+    "\\$&"
+  );
+
+  const regex = new RegExp(
+    `(^|[^a-z0-9])${escaped}($|[^a-z0-9])`,
+    "i"
+  );
+
+  return regex.test(text);
 }
 
 function extractEvidence(repositories, claimedSkills) {
@@ -32,10 +56,14 @@ function extractEvidence(repositories, claimedSkills) {
       const normalized = normalizeSkill(skill);
 
       const languageMatch = languages.some(
-        (language) => normalizeSkill(language) === normalized
+        (language) =>
+          normalizeSkill(language) === normalized
       );
 
-      const textMatch = searchableText.includes(normalized);
+      const textMatch = matchesSkill(
+        searchableText,
+        skill
+      );
 
       if (languageMatch || textMatch) {
         evidence[normalized].repositories.push({
@@ -47,7 +75,8 @@ function extractEvidence(repositories, claimedSkills) {
           recentCommitCount: repo.recentCommitCount
         });
 
-        evidence[normalized].totalStars += repo.stars || 0;
+        evidence[normalized].totalStars +=
+          repo.stars || 0;
 
         evidence[normalized].totalCommits +=
           repo.recentCommitCount || 0;

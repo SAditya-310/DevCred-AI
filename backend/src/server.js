@@ -10,6 +10,10 @@ app.use(cors({
 }));
 
 app.use(express.json());
+const assessmentRoutes =
+  require("./routes/assessment_routes");
+
+app.use("/api/assessments", assessmentRoutes);
 connectDB();
 app.get("/api/health", (req, res) => {
     res.status(200).json({
@@ -22,6 +26,9 @@ const PORT = process.env.PORT || 5000;
 const githubRoutes = require("./routes/github_routes");
 
 app.use("/api/github", githubRoutes);
+const resumeRoutes = require("./routes/resume_routes");
+
+app.use("/api/resume", resumeRoutes);
 
 app.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);

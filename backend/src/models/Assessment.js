@@ -29,13 +29,13 @@ const assessmentSchema = new mongoose.Schema(
 
       confidence: Number,
 
+      explanation: String,
+
       evidence: [{
         repository: String,
         description: String,
         relevance: String
-      }],
-
-      explanation: String
+      }]
     }],
 
     overallScore: {
@@ -44,13 +44,9 @@ const assessmentSchema = new mongoose.Schema(
       max: 100
     },
 
-    summary: {
-      type: String
-    },
+    summary: String,
 
-    processingTime: {
-      type: Number
-    }
+    processingTime: Number
   },
   { timestamps: true }
 );
