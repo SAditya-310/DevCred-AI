@@ -30,6 +30,108 @@ function hashAccessToken(token) {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
+async function setCurrentStage(assessmentId, stage) {
+  await Assessment.findByIdAndUpdate(assessmentId, {
+    currentStage: stage,
+    stageStartedAt: new Date()
+  });
+}
+
+async function runTimedPhase(
+  assessmentId,
+  phaseTimings,
+  phase,
+  operation
+) {
+  await setCurrentStage(assessmentId, phase);
+  const startedAt = Date.now();
+
+  try {
+    const result = await operation();
+    phaseTimings.push({
+      phase,
+      durationMs: Date.now() - startedAt,
+      status: "completed"
+    });
+
+    await Assessment.findByIdAndUpdate(assessmentId, {
+      phaseTimings,
+      currentStage: phase
+    });
+
+    return result;
+  } catch (error) {
+    phaseTimings.push({
+      phase,
+      durationMs: Date.now() - startedAt,
+      status: "failed"
+    });
+    error.assessmentStage = phase;
+
+    await Assessment.findByIdAndUpdate(assessmentId, {
+      phaseTimings,
+      currentStage: phase
+    });
+
+    throw error;
+  }
+}
+
+async function runParallelPhases(
+  assessmentId,
+  phaseTimings,
+  stage,
+  phases
+) {
+  await setCurrentStage(assessmentId, stage);
+
+  const outcomes = await Promise.all(
+    phases.map(async ({ phase, operation }) => {
+      const startedAt = Date.now();
+
+      try {
+        return {
+          phase,
+          result: await operation(),
+          durationMs: Date.now() - startedAt,
+          status: "completed"
+        };
+      } catch (error) {
+        return {
+          phase,
+          error,
+          durationMs: Date.now() - startedAt,
+          status: "failed"
+        };
+      }
+    })
+  );
+
+  phaseTimings.push(
+    ...outcomes.map(({ phase, durationMs, status }) => ({
+      phase,
+      durationMs,
+      status
+    }))
+  );
+
+  await Assessment.findByIdAndUpdate(assessmentId, {
+    phaseTimings,
+    currentStage: stage
+  });
+
+  const failedPhase = outcomes.find(
+    outcome => outcome.status === "failed"
+  );
+
+  if (failedPhase) {
+    failedPhase.error.assessmentStage = failedPhase.phase;
+    throw failedPhase.error;
+  }
+
+  return outcomes.map(outcome => outcome.result);
+}
+
 function prepareEvidenceForGemini(evidence) {
   return evidence.map(item => ({
     ...item,
@@ -52,53 +154,98 @@ async function processAssessment({
   startedAt
 }) {
   let stage = "resume and GitHub profile retrieval";
+  const phaseTimings = [];
 
   try {
-    const [pdfResult, githubProfile] = await Promise.all([
-      extractResumeText(resumeBuffer),
-      githubService.getUserProfile(username)
-    ]);
+    const [pdfResult, githubProfile] = await runParallelPhases(
+      assessmentId,
+      phaseTimings,
+      "Reading resume PDF and fetching GitHub profile",
+      [
+        {
+          phase: "PDF text extraction",
+          operation: () => extractResumeText(resumeBuffer)
+        },
+        {
+          phase: "GitHub profile lookup",
+          operation: () => githubService.getUserProfile(username)
+        }
+      ]
+    );
 
-    stage = "resume extraction and GitHub repository scan";
-    const [resumeData, repositories] = await Promise.all([
-      extractResumeData(pdfResult.text),
-      githubService.getRepositories(
-        username,
-        githubProfile.public_repos
-      )
-    ]);
+    stage = "resume and repository listing";
+    const [resumeData, repositories] = await runParallelPhases(
+      assessmentId,
+      phaseTimings,
+      "Extracting resume skills and listing repositories",
+      [
+        {
+          phase: "Gemini resume extraction",
+          operation: () => extractResumeData(pdfResult.text)
+        },
+        {
+          phase: "GitHub repository listing",
+          operation: () => githubService.getRepositories(
+            username,
+            githubProfile.public_repos
+          )
+        }
+      ]
+    );
 
-    const skills = [
-      ...new Set(
-        (resumeData.skills || [])
-          .filter(skill => typeof skill === "string")
-          .map(skill => skill.trim())
-          .filter(Boolean)
-      )
-    ];
+    stage = "resume skill validation";
+    const skills = await runTimedPhase(
+      assessmentId,
+      phaseTimings,
+      "Validating extracted skills",
+      async () => {
+        const extractedSkills = [
+          ...new Set(
+            (resumeData.skills || [])
+              .filter(skill => typeof skill === "string")
+              .map(skill => skill.trim())
+              .filter(Boolean)
+          )
+        ];
 
-    if (skills.length === 0 || skills.length > 30) {
-      throw new Error(
-        "Resume must contain between 1 and 30 identifiable skills"
-      );
-    }
+        if (
+          extractedSkills.length === 0 ||
+          extractedSkills.length > 30
+        ) {
+          throw new Error(
+            "Resume must contain between 1 and 30 identifiable skills"
+          );
+        }
+
+        return extractedSkills;
+      }
+    );
 
     stage = "detailed GitHub repository analysis";
-    const detailedRepositories = await analyzeRepositories(
-      username,
-      repositories
+    const detailedRepositories = await runTimedPhase(
+      assessmentId,
+      phaseTimings,
+      `Analyzing ${repositories.length} GitHub repositories`,
+      () => analyzeRepositories(username, repositories)
     );
 
     stage = "skill evidence extraction";
-    const evidence = extractEvidence(
-      detailedRepositories,
-      skills
+    const evidence = await runTimedPhase(
+      assessmentId,
+      phaseTimings,
+      "Matching repository evidence to skills",
+      async () => extractEvidence(detailedRepositories, skills)
     );
 
     stage = "Gemini skill verification";
-    const aiResult = await verifySkills(
-      skills,
-      prepareEvidenceForGemini(evidence)
+    const aiResult = await runTimedPhase(
+      assessmentId,
+      phaseTimings,
+      "Generating AI skill assessment",
+      () => verifySkills(
+        skills,
+        prepareEvidenceForGemini(evidence)
+      )
     );
 
     const overallScore = Math.round(
@@ -107,15 +254,6 @@ async function processAssessment({
         0
       ) / Math.max(aiResult.claims.length, 1)
     );
-
-    stage = "saving assessment";
-    const developerProfile = await DeveloperProfile.create({
-      githubUsername: githubProfile.login,
-      githubUrl: githubProfile.html_url,
-      claimedSkills: skills,
-      repositoriesAnalyzed: repositories.length,
-      resumeData
-    });
 
     const assessmentClaims = aiResult.claims.map(claim => {
       const matchingEvidence = evidence.find(
@@ -140,10 +278,18 @@ async function processAssessment({
       };
     });
 
-    const completedAt = Date.now();
+    stage = "saving assessment";
+    const saveStartedAt = Date.now();
+    const developerProfile = await DeveloperProfile.create({
+      githubUsername: githubProfile.login,
+      githubUrl: githubProfile.html_url,
+      claimedSkills: skills,
+      repositoriesAnalyzed: repositories.length,
+      resumeData
+    });
+
     await Assessment.findByIdAndUpdate(assessmentId, {
       developerProfileId: developerProfile._id,
-      status: "completed",
       githubUsername: githubProfile.login,
       githubName: githubProfile.name,
       githubUrl: githubProfile.html_url,
@@ -152,20 +298,36 @@ async function processAssessment({
       repositoriesDetailed: detailedRepositories.length,
       claims: assessmentClaims,
       overallScore,
-      summary: aiResult.summary,
-      processingTime: completedAt - startedAt,
+      summary: aiResult.summary
+    });
+
+    phaseTimings.push({
+      phase: "Saving assessment",
+      durationMs: Date.now() - saveStartedAt,
+      status: "completed"
+    });
+
+    await Assessment.findByIdAndUpdate(assessmentId, {
+      status: "completed",
+      currentStage: "Completed",
+      stageStartedAt: new Date(),
+      phaseTimings,
+      processingTime: Date.now() - startedAt,
       jobError: undefined
     });
   } catch (error) {
-    const message = `${stage} failed: ${
-      error.message || "Unknown error"
-    }`;
+    stage = error.assessmentStage || stage;
+    const message = `${stage} failed: ${error.message || "Unknown error"
+      }`;
 
     console.error("Assessment job failed:", message);
 
     try {
       await Assessment.findByIdAndUpdate(assessmentId, {
         status: "failed",
+        currentStage: stage,
+        stageStartedAt: new Date(),
+        phaseTimings,
         jobError: message,
         processingTime: Date.now() - startedAt
       });
@@ -197,6 +359,9 @@ async function createAssessment(req, res) {
     const accessToken = crypto.randomBytes(32).toString("hex");
     const assessment = await Assessment.create({
       status: "processing",
+      currentStage: "Queued",
+      stageStartedAt: new Date(startedAt),
+      processingStartedAt: new Date(startedAt),
       githubUsername: username,
       accessTokenHash: hashAccessToken(accessToken)
     });
@@ -280,9 +445,18 @@ async function getAssessmentStatus(req, res) {
       });
     }
 
+    const now = Date.now();
     const response = {
       success: true,
       status: assessment.status,
+      currentStage: assessment.currentStage,
+      currentStageElapsedMs: assessment.stageStartedAt
+        ? now - assessment.stageStartedAt.getTime()
+        : 0,
+      totalElapsedMs: assessment.processingStartedAt
+        ? now - assessment.processingStartedAt.getTime()
+        : 0,
+      phaseTimings: assessment.phaseTimings || [],
       githubUsername: assessment.githubUsername,
       repositoriesScanned: assessment.repositoriesScanned,
       repositoriesDetailed: assessment.repositoriesDetailed
@@ -306,7 +480,8 @@ async function getAssessmentStatus(req, res) {
         claims: assessment.claims,
         processingTime: assessment.processingTime,
         repositoriesScanned: assessment.repositoriesScanned,
-        repositoriesDetailed: assessment.repositoriesDetailed
+        repositoriesDetailed: assessment.repositoriesDetailed,
+        phaseTimings: assessment.phaseTimings || []
       };
     }
 

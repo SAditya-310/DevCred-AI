@@ -22,6 +22,17 @@ const assessmentSchema = new mongoose.Schema(
     },
 
     jobError: String,
+    currentStage: String,
+    stageStartedAt: Date,
+    processingStartedAt: Date,
+    phaseTimings: [{
+      phase: String,
+      durationMs: Number,
+      status: {
+        type: String,
+        enum: ["completed", "failed"]
+      }
+    }],
     githubUsername: String,
     githubName: String,
     githubUrl: String,
