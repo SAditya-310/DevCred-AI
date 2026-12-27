@@ -1,4 +1,5 @@
 const express = require("express");
+const { rateLimit } = require("express-rate-limit");
 const multer = require("multer");
 
 const {
@@ -7,6 +8,17 @@ const {
 } = require("../controllers/assessment_controller");
 
 const router = express.Router();
+
+const assessmentCreationLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Too many assessment requests. Please try again later."
+  }
+});
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -23,7 +35,12 @@ const upload = multer({
 });
 
 // Create assessment using resume + GitHub username
-router.post("/", upload.single("resume"), createAssessment);
+router.post(
+  "/",
+  assessmentCreationLimiter,
+  upload.single("resume"),
+  createAssessment
+);
 router.get("/:id", getAssessmentStatus);
 
 module.exports = router;
